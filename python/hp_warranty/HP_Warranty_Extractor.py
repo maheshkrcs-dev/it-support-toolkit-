@@ -1,17 +1,17 @@
 """
-Universal HP Device Warranty Extractor
+Universal HP Warranty Extractor — In-Store Assets edition
 Supports CSV, XLSX and XLSM inventory files.
 
 Workflow:
   * Reads the existing Model and Configuration values from the inventory file.
-  * Detects a serial-number column for any HP device (laptops, desktops, monitors, printers, etc.).
+  * Detects a serial-number column wherever it appears (including "Serial Number").
   * Uses HP's Multiple products form in batches of 2.
   * Reads warranty status from each matching result card.
   * Opens View details to read the actual End date.
   * Uses Multiple products mode first, in batches of 2.
   * If a serial is unresolved, uses Single product mode for that serial on Attempt 2.
   * The next batch always returns to Multiple products mode (2 serials).
-  * Adds Model No, Warranty Expiry Date, Warranty Status and Remaining Warranty Days.
+  * Adds Model No, Laptop Warranty and Warranty Status without changing inventory columns.
   * Saves a separate output file after every completed batch and never overwrites input.
 
 Install:
@@ -23,10 +23,12 @@ Before running:
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -39,16 +41,18 @@ from selenium.common.exceptions import (
     WebDriverException,
 )
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 
 # ======================== USER SETTINGS ========================
-INPUT_FILE = "inventory.csv"  # Set this to your local inventory filename
+INPUT_FILE = "inventory.csv"  # Replace with your inventory filename, or keep one CSV beside this script.
 EXCEL_SHEET_NAME = None        # None = first worksheet
 RESULT_TIMEOUT = 10
 MAX_ATTEMPTS = 2
 BATCH_SIZE = 2
+REFRESH_MODEL_FROM_HP = True  # Look up serials even when Model No already has a value.
 COUNTRY_NAME = "India"
 FIELD_TIMEOUT = 25
 PAGE_LOAD_TIMEOUT = 45
@@ -56,12 +60,12 @@ PAGE_LOAD_TIMEOUT = 45
 
 HP_URL = "https://support.hp.com/in-en/check-warranty"
 MODEL_COLUMN = "Model No"
-EXPIRY_COLUMN = "Warranty Expiry Date"
+EXPIRY_COLUMN = "Laptop Warranty"
 STATUS_COLUMN = "Warranty Status"
-REMAINING_COLUMN = "Remaining Warranty Days"
-LEGACY_EXPIRY_COLUMNS = ("Laptop Warranty", "Warranty End Date", "Warranty expire date")
+REMAINING_COLUMN = "Warranty Remaining days"
+LEGACY_EXPIRY_COLUMNS = ("Warranty End Date", "Warranty expire date")
 LEGACY_STATUS_COLUMNS = ("Warranty status",)
-LEGACY_REMAINING_COLUMNS = ("Remaining Warranty", "Warranty Remaining Days")
+MONITOR_SERIAL_WORDS = ("monitor", "display", "screen")
 
 BASE_DIR = Path(__file__).resolve().parent
 INPUT_PATH = BASE_DIR / INPUT_FILE
@@ -70,13 +74,18 @@ OUTPUT_PATH = INPUT_PATH.with_name(f"{INPUT_PATH.stem}_Warranty{OUTPUT_SUFFIX}")
 LOG_PATH = OUTPUT_PATH.with_suffix(".log")
 
 SERIAL_HEADER_ALIASES = {
-    "device serial no", "device serial number", "device serial",
+    "laptop serial no", "laptop serial number", "laptop serial",
     "laptop sr no", "laptop sr. no", "laptop s/n",
     "serial number", "serial no", "asset serial no", "asset serial number",
     "asset serial", "serial", "serialnumber", "serial #", "asset serial no.",
     "asset serial #", "hp serial number", "product serial number",
     "device serial number", "service tag", "device serial",
 }
+
+SERVER_UNAVAILABLE_PHRASES = (
+    "server is not available", "server not available", "service unavailable",
+    "temporarily unavailable", "site is temporarily unavailable", "too many requests",
+)
 
 NO_RESULT_PHRASES = (
     "no results found", "no result found", "could not find your product",
@@ -94,6 +103,21 @@ STATUS_MAP = {
     "cancelled": "Expired",
     "canceled": "Expired",
 }
+
+
+class HPServerUnavailable(RuntimeError):
+    """HP returned a temporary service error; retry after a cooldown."""
+
+
+def hp_server_unavailable(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in SERVER_UNAVAILABLE_PHRASES)
+
+
+def raise_if_hp_unavailable(driver):
+    body = driver.find_element(By.TAG_NAME, "body").text or ""
+    if hp_server_unavailable(body):
+        raise HPServerUnavailable("HP warranty site reports that the server is unavailable.")
 
 
 def normalize_header(value: object) -> str:
@@ -125,40 +149,34 @@ def save_output(df: pd.DataFrame, path: Path, file_type: str):
         df.to_excel(path, index=False, engine="openpyxl")
 
 
-def find_device_serial_column(df: pd.DataFrame) -> str:
-    """Find a serial-number column for any HP device; monitor serials are valid."""
+def find_laptop_serial_column(df: pd.DataFrame) -> str:
+    """Find only the laptop serial column; never use Monitor Serial No."""
     normalized = [(column, normalize_header(column)) for column in df.columns]
 
-    # Prefer a device-specific serial header, regardless of device type.
+    # Explicit laptop serial header wins.
     for column, name in normalized:
-        if "serial" in name and any(word in name for word in ("hp", "device", "asset", "product", "laptop", "desktop", "monitor", "printer")):
+        if "laptop" in name and "serial" in name:
             return column
 
     aliases = {normalize_header(x) for x in SERIAL_HEADER_ALIASES}
     for column, name in normalized:
+        if any(word in name for word in MONITOR_SERIAL_WORDS):
+            continue
         if name in aliases:
             return column
 
-    # Last-resort match for headers such as "Workstation S/N" or "Display Serial".
     for column, name in normalized:
-        if "serial" in name or name.endswith(" s n"):
+        if any(word in name for word in MONITOR_SERIAL_WORDS):
+            continue
+        if "serial" in name and any(
+            word in name for word in ("asset", "device", "product", "hp", "laptop")
+        ):
             return column
 
     raise ValueError(
-        f"Cannot identify a device serial-number column. Headers found: {list(df.columns)}. "
-        "Use a column such as HP Serial Number, Device Serial Number, Monitor Serial No or Serial Number."
+        f"Cannot identify a LAPTOP serial-number column. Headers found: {list(df.columns)}. "
+        "Monitor Serial No is explicitly excluded."
     )
-
-
-def calculate_remaining_days(expiry_value: object) -> str:
-    """Return whole calendar days until expiry; expired warranties return 0."""
-    value = str(expiry_value or "").strip()
-    if not value or value.lower() in {"not found", "nan", "none"}:
-        return "Not Found"
-    parsed = pd.to_datetime(value, errors="coerce", dayfirst=True)
-    if pd.isna(parsed):
-        return "Not Found"
-    return str(max(0, (parsed.date() - pd.Timestamp.today().date()).days))
 
 
 def create_driver():
@@ -365,8 +383,8 @@ def select_country_if_needed(driver):
 
 
 def submit_batch(driver, serials):
-    if len(serials) != 2:
-        raise ValueError(f"HP batch must contain exactly 2 serials; got {len(serials)}.")
+    if not 1 <= len(serials) <= 2:
+        raise ValueError(f"HP batch must contain 1 or 2 serials; got {len(serials)}.")
     open_multiple_products_form(driver)
     ensure_fields(driver, 2)
     for i, serial in enumerate(serials):
@@ -377,7 +395,7 @@ def submit_batch(driver, serials):
         field = fields[i]
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", field)
         field.click()
-        field.send_keys("CTRL", "a")
+        field.send_keys(Keys.CONTROL, "a")
         field.send_keys(serial)
         actual = (field.get_attribute("value") or "").strip()
         if actual.upper() != serial.upper():
@@ -399,7 +417,9 @@ def submit_batch(driver, serials):
     WebDriverWait(driver, RESULT_TIMEOUT).until(
         lambda d: "multiple results" in (d.find_element(By.TAG_NAME, "body").text or "").lower()
         or any(p in (d.find_element(By.TAG_NAME, "body").text or "").lower() for p in NO_RESULT_PHRASES)
+        or hp_server_unavailable(d.find_element(By.TAG_NAME, "body").text or "")
     )
+    raise_if_hp_unavailable(driver)
     time.sleep(0.3)
 
 
@@ -487,11 +507,49 @@ def extract_end_date(text: str):
     return None
 
 
+def calculate_remaining_days(end_date_text: str | None, status: str | None = None):
+    """Format remaining coverage as calendar months and days; expired coverage is 0."""
+    if status and status.strip().lower() == "expired":
+        return "0"
+    if not end_date_text:
+        return None
+    formats = (
+        "%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y",
+        "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%m-%d-%Y", "%d-%m-%Y",
+    )
+    end_date = None
+    for fmt in formats:
+        try:
+            end_date = datetime.strptime(end_date_text.strip(), fmt).date()
+            break
+        except ValueError:
+            continue
+    if end_date is None:
+        return None
+
+    today = date.today()
+    months = (end_date.year - today.year) * 12 + end_date.month - today.month
+    anchor_day = min(today.day, calendar.monthrange(today.year + (today.month - 1 + months) // 12,
+                                                    (today.month - 1 + months) % 12 + 1)[1])
+    anchor_month_index = today.month - 1 + months
+    anchor = date(today.year + anchor_month_index // 12, anchor_month_index % 12 + 1, anchor_day)
+    if anchor > end_date:
+        months -= 1
+        anchor_month_index = today.month - 1 + months
+        anchor_day = min(today.day, calendar.monthrange(today.year + anchor_month_index // 12,
+                                                        anchor_month_index % 12 + 1)[1])
+        anchor = date(today.year + anchor_month_index // 12, anchor_month_index % 12 + 1, anchor_day)
+    days = max(0, (end_date - anchor).days)
+    month_label = "month" if months == 1 else "months"
+    day_label = "day" if days == 1 else "days"
+    return f"{months} {month_label} and {days} {day_label}"
+
+
 def extract_model(text: str):
     """Extract HP model/product name from the warranty result/detail page."""
     lines=[re.sub(r"\s+"," ",str(x)).strip(" :-\t") for x in text.splitlines() if str(x).strip()]
     patterns=[
-        r"^\s*model\s*(?:number|no\.?|#)\s*[:\-]\s*(.+)$",
+        r"^\s*model\s*(?:number|no\.?|#)?\s*[:\-]\s*(.+)$",
         r"^\s*product\s*model\s*[:\-]\s*(.+)$",
         r"^\s*model\s*name\s*[:\-]\s*(.+)$",
         r"^\s*product\s*name\s*[:\-]\s*(.+)$",
@@ -507,6 +565,11 @@ def extract_model(text: str):
         if re.fullmatch(r"(?:product\s*)?name\s*:?",line,re.I) and i+1<len(lines):
             if lines[i+1]:
                 return lines[i+1]
+    # HP's coverage page places the device model heading immediately before its serial.
+    for i, line in enumerate(lines):
+        nearby = " ".join(lines[i + 1:i + 4]).lower()
+        if re.match(r"^HP\s+\S", line, re.I) and "serial" in nearby:
+            return line
     for line in lines:
         if re.search(r"\bHP\s+(?:ProBook|EliteBook|ZBook|Pro\s+Notebook|Elite\s+Notebook|Victus|OMEN|ENVY|Pavilion)\b",line,re.I):
             if len(line)<=180 and not re.search(r"\bserial\s*[:#]?\b",line,re.I):
@@ -531,6 +594,7 @@ def read_detail_for_result(driver, serial):
         WebDriverWait(driver, RESULT_TIMEOUT).until(
             lambda d: len(d.window_handles) > len(old_handles)
             or "end date" in (d.find_element(By.TAG_NAME, "body").text or "").lower()
+            or hp_server_unavailable(d.find_element(By.TAG_NAME, "body").text or "")
         )
     except TimeoutException:
         pass
@@ -539,6 +603,7 @@ def read_detail_for_result(driver, serial):
     opened_new_tab = bool(new_handles)
     if opened_new_tab:
         driver.switch_to.window(new_handles[-1])
+    raise_if_hp_unavailable(driver)
 
     try:
         WebDriverWait(driver, RESULT_TIMEOUT).until(
@@ -546,6 +611,7 @@ def read_detail_for_result(driver, serial):
         )
         detail_text = driver.find_element(By.TAG_NAME, "body").text or ""
         expiry = extract_end_date(detail_text)
+        status = parse_status(detail_text) or status
         model = extract_model(detail_text) or model
     except TimeoutException:
         expiry = None
@@ -575,6 +641,8 @@ def lookup_batch(driver, serials):
                 results[serial]=(expiry or "Not Found",status or "Not Found",model or "Not Found","Completed")
             else:
                 results[serial]=(None,None,None,"Not Found")
+        except HPServerUnavailable:
+            raise
         except (TimeoutException,NoSuchElementException,StaleElementReferenceException,
                 ElementClickInterceptedException,WebDriverException) as exc:
             log.warning("Could not extract details for %s: %s",serial,str(exc)[:180])
@@ -599,8 +667,11 @@ def lookup_single(driver, serial):
             fields[0].clear(); fields[0].send_keys(serial); fields[0].send_keys("\n")
             WebDriverWait(driver,RESULT_TIMEOUT).until(
                 lambda d:"end date" in (d.find_element(By.TAG_NAME,"body").text or "").lower()
-                or any(p in (d.find_element(By.TAG_NAME,"body").text or "").lower() for p in NO_RESULT_PHRASES))
+                or any(p in (d.find_element(By.TAG_NAME,"body").text or "").lower() for p in NO_RESULT_PHRASES)
+                or hp_server_unavailable(d.find_element(By.TAG_NAME,"body").text or ""))
             text=driver.find_element(By.TAG_NAME,"body").text or ""
+            if hp_server_unavailable(text):
+                raise HPServerUnavailable("HP warranty site reports that the server is unavailable.")
             if any(p in text.lower() for p in NO_RESULT_PHRASES):
                 last=("Not Found","Not Found","Not Found","Not Found")
             else:
@@ -611,7 +682,6 @@ def lookup_single(driver, serial):
         except (TimeoutException,NoSuchElementException,StaleElementReferenceException,
                 ElementClickInterceptedException,WebDriverException) as exc:
             log.warning("Single retry %d/%d for %s failed: %s",attempt,MAX_ATTEMPTS,serial,str(exc)[:180])
-        if attempt<MAX_ATTEMPTS: time.sleep(1)
     return last
 
 
@@ -628,14 +698,22 @@ def validate_batch_size():
 
 def main():
     validate_batch_size()
+    global INPUT_PATH, OUTPUT_PATH, LOG_PATH
+    if not INPUT_PATH.exists():
+        candidates = sorted(p for p in BASE_DIR.glob("*.csv") if not p.stem.endswith("_Warranty"))
+        if len(candidates) == 1:
+            INPUT_PATH = candidates[0]
+            OUTPUT_PATH = INPUT_PATH.with_name(f"{INPUT_PATH.stem}_Warranty{INPUT_PATH.suffix}")
+            LOG_PATH = OUTPUT_PATH.with_suffix(".log")
     if not INPUT_PATH.exists():
         print(f"ERROR: Input file not found: {INPUT_PATH}")
         print("Edit INPUT_FILE at the top of the script.")
         sys.exit(1)
 
     try:
-        df, file_type = load_input(INPUT_PATH)
-        serial_column = find_device_serial_column(df)
+        resume_path = OUTPUT_PATH if OUTPUT_PATH.exists() else INPUT_PATH
+        df, file_type = load_input(resume_path)
+        serial_column = find_laptop_serial_column(df)
     except Exception as exc:
         print(f"ERROR: {exc}")
         sys.exit(1)
@@ -649,14 +727,6 @@ def main():
         else:
             df[EXPIRY_COLUMN]=""
 
-    if REMAINING_COLUMN not in df.columns:
-        for legacy in LEGACY_REMAINING_COLUMNS:
-            if legacy in df.columns:
-                df.rename(columns={legacy: REMAINING_COLUMN}, inplace=True)
-                break
-        else:
-            df[REMAINING_COLUMN] = ""
-
     if STATUS_COLUMN not in df.columns:
         for legacy in LEGACY_STATUS_COLUMNS:
             if legacy in df.columns:
@@ -668,21 +738,16 @@ def main():
     if MODEL_COLUMN not in df.columns:
         df[MODEL_COLUMN]=""
 
-    log.info("Using HP device serial column '%s'.", serial_column)
+    if REMAINING_COLUMN not in df.columns:
+        df[REMAINING_COLUMN]=""
 
-    # Keep remaining days current even when an earlier run already populated expiry.
-    today = pd.Timestamp.today().date()
-    for idx in range(len(df)):
-        expiry_value = str(df.at[idx, EXPIRY_COLUMN]).strip()
-        df.at[idx, REMAINING_COLUMN] = calculate_remaining_days(expiry_value)
-        parsed_expiry = pd.to_datetime(expiry_value, errors="coerce", dayfirst=True)
-        if pd.notna(parsed_expiry) and parsed_expiry.date() < today:
-            df.at[idx, STATUS_COLUMN] = "Expired"
-        elif pd.notna(parsed_expiry) and not str(df.at[idx, STATUS_COLUMN]).strip():
-            df.at[idx, STATUS_COLUMN] = "Active"
+    log.info("Using LAPTOP serial column '%s'; monitor serial columns are ignored.", serial_column)
+
 
     save_output(df, OUTPUT_PATH, file_type)
     log.info("Input: %s", INPUT_PATH)
+    if OUTPUT_PATH.exists():
+        log.info("Resuming from existing output: %s", OUTPUT_PATH)
     log.info("Serial column: %s | rows: %d | batch size: %d", serial_column, len(df), BATCH_SIZE)
     log.info("Output columns: %s | %s | %s | %s", MODEL_COLUMN, EXPIRY_COLUMN, STATUS_COLUMN, REMAINING_COLUMN)
     log.info("Output: %s | RESULT_TIMEOUT=%d | MAX_ATTEMPTS=%d", OUTPUT_PATH, RESULT_TIMEOUT, MAX_ATTEMPTS)
@@ -693,11 +758,13 @@ def main():
         serial = str(df.at[idx, serial_column]).strip()
         if not serial:
             continue
-        if (
-            str(df.at[idx, EXPIRY_COLUMN]).strip()
-            and str(df.at[idx, STATUS_COLUMN]).strip()
-            and str(df.at[idx, MODEL_COLUMN]).strip()
-        ):
+        values = (
+            str(df.at[idx, EXPIRY_COLUMN]).strip(),
+            str(df.at[idx, STATUS_COLUMN]).strip(),
+            str(df.at[idx, MODEL_COLUMN]).strip(),
+            str(df.at[idx, REMAINING_COLUMN]).strip(),
+        )
+        if all(value and value.lower() != "not found" for value in values):
             continue
         pending.append((idx, serial))
 
@@ -726,17 +793,12 @@ def main():
             attempt_results = {}
             for sub_batch in chunks(unresolved, BATCH_SIZE):
                 try:
-                    if len(sub_batch) == 2:
-                        attempt_results.update(lookup_batch(driver, sub_batch))
-                    else:
-                        # HP's Multiple Products form requires two serial fields.
-                        # Process a final odd serial through Single Product mode.
-                        serial = sub_batch[0]
-                        expiry, status, model, outcome = lookup_single(driver, serial)
-                        attempt_results[serial] = (expiry, status, model, outcome)
+                    attempt_results.update(lookup_batch(driver, sub_batch))
+                except HPServerUnavailable:
+                    raise
                 except (TimeoutException, NoSuchElementException, StaleElementReferenceException,
                         ElementClickInterceptedException, WebDriverException) as exc:
-                    log.warning("Warranty lookup failed: %s", str(exc)[:220])
+                    log.warning("Multiple-products attempt failed: %s", str(exc)[:220])
                     for serial in sub_batch:
                         attempt_results.setdefault(serial, (None, None, None, "Not Found"))
 
@@ -807,6 +869,7 @@ def main():
                     existing_expiry = str(df.at[idx, EXPIRY_COLUMN]).strip()
                     existing_status = str(df.at[idx, STATUS_COLUMN]).strip()
                     existing_model = str(df.at[idx, MODEL_COLUMN]).strip()
+                    existing_remaining = str(df.at[idx, REMAINING_COLUMN]).strip()
 
                     if expiry_found:
                         df.at[idx, EXPIRY_COLUMN] = expiry
@@ -823,18 +886,22 @@ def main():
                     elif not existing_model:
                         df.at[idx, MODEL_COLUMN] = "Not Found"
 
-                    # Recalculate on every run so remaining days stay current.
-                    df.at[idx, REMAINING_COLUMN] = calculate_remaining_days(df.at[idx, EXPIRY_COLUMN])
-                    expiry_date = pd.to_datetime(df.at[idx, EXPIRY_COLUMN], errors="coerce", dayfirst=True)
-                    if pd.notna(expiry_date) and expiry_date.date() < pd.Timestamp.today().date():
-                        df.at[idx, STATUS_COLUMN] = "Expired"
-                    elif pd.notna(expiry_date) and not str(df.at[idx, STATUS_COLUMN]).strip():
-                        df.at[idx, STATUS_COLUMN] = "Active"
+                    effective_expiry = expiry if expiry_found else existing_expiry
+                    effective_status = status if status_found else existing_status
+                    remaining_days = calculate_remaining_days(effective_expiry, effective_status)
+                    if remaining_days is not None:
+                        df.at[idx, REMAINING_COLUMN] = str(remaining_days)
+                    elif effective_status.strip().lower() == "expired":
+                        df.at[idx, REMAINING_COLUMN] = "0"
+                    elif not existing_remaining:
+                        df.at[idx, REMAINING_COLUMN] = "Not Found"
 
             save_output(df, OUTPUT_PATH, file_type)
             log.info("Saved batch %d/%d. Completed=%d | Not Found=%d",
                      batch_no, len(batches), completed, not_found)
 
+    except HPServerUnavailable as exc:
+        log.error("HP remained unavailable after retries. Completed batches are saved; rerun later to resume. %s", exc)
     except KeyboardInterrupt:
         log.warning("Interrupted. Progress saved so far.")
     finally:
