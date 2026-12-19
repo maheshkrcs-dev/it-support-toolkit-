@@ -20,8 +20,9 @@ Practical, safety-first utilities for desktop support and IT infrastructure lear
 | Network Diagnostics | DNS lookup and optional four-packet ping test | Windows, Linux, macOS (ping flags vary) |
 | Device Information | Basic OS, CPU, memory, and root/system-drive disk summary | Windows, Linux, macOS (memory fields vary) |
 | System Health Check | CIM-based CPU load, memory, system-drive space, uptime, and battery status when available | Windows PowerShell 5.1+ |
+| HP Warranty Extractor | Reads HP device serials from CSV/Excel inventory and exports model, warranty expiry, status, and remaining days | Windows, Linux, macOS with Chrome |
 
-No third-party Python packages are required for the Python tools.
+No third-party packages are needed for the existing network-diagnostics and device-information scripts. The HP Warranty Extractor has its own dependencies in `python/hp_warranty/requirements.txt`.
 
 ## Quick start
 
@@ -67,7 +68,18 @@ python python/device_info/device_info.py --include-hostname
 
 Review output before sharing it publicly.
 
-### 4. Run the Windows health check
+### 4. Check HP device warranty details
+
+The HP warranty utility is kept separate because it uses Selenium and reads local inventory files. See [HP Warranty Extractor](python/hp_warranty/README.md) for installation and usage. Install its dependencies from the repository root:
+
+```bash
+python -m pip install -r python/hp_warranty/requirements.txt
+python python/hp_warranty/HP_Warranty_Extractor.py
+```
+
+Set the input filename in the script before running. Do not commit company inventory files or output logs.
+
+### 5. Run the Windows health check
 
 From PowerShell on Windows:
 
