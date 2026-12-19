@@ -1,6 +1,8 @@
 import unittest
 from datetime import date, timedelta
 
+import pandas as pd
+
 from python.hp_warranty.HP_Warranty_Extractor import (
     calculate_remaining_days,
     extract_end_date,
@@ -15,13 +17,12 @@ class WarrantyHelperTests(unittest.TestCase):
         self.assertEqual(normalize_header(" HP Serial Number "), "hp serial number")
 
     def test_find_serial_column(self):
-        self.assertEqual(
-            find_device_serial_column(["Asset Tag", "Monitor Serial No"]),
-            "Monitor Serial No",
-        )
+        frame = pd.DataFrame(columns=["Asset Tag", "Monitor Serial No"])
+        self.assertEqual(find_device_serial_column(frame), "Monitor Serial No")
 
     def test_find_generic_serial_column(self):
-        self.assertEqual(find_device_serial_column(["Asset", "Serial Number"]), "Serial Number")
+        frame = pd.DataFrame(columns=["Asset", "Serial Number"])
+        self.assertEqual(find_device_serial_column(frame), "Serial Number")
 
     def test_remaining_days_for_future_date(self):
         expiry = (date.today() + timedelta(days=12)).strftime("%d-%m-%Y")
